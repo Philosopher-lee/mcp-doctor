@@ -96,6 +96,22 @@ class TestChecks(unittest.TestCase):
         payload = json.loads(json.dumps(report.to_dict()))
         self.assertFalse(payload["ok"])
 
+    def test_check_env_warns_on_unset_placeholder(self) -> None:
+        config = {
+            "mcpServers": {
+                "needs-env": {
+                    "command": sys.executable,
+                    "env": {
+                        "API_TOKEN": "${MCP_DOCTOR_UNSET_TEST_VAR_XYZ}"
+                    },
+                }
+            }
+        }
+        report = diagnose_config(config, check_env=True)
+        self.assertTrue(report.ok)
+        self.assertEqual(report.warning_count, 1)
+        self.assertEqual(report.servers[0].findings[0].code, "UNSET_ENV_VAR")
+
 
 if __name__ == "__main__":
     unittest.main()

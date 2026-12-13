@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -163,3 +165,100 @@ def probe_stdio_server(
                     stream.close()
                 except OSError:
                     pass
+
+
+def _parse_http_jsonrpc_body(raw_body: str, content_type: str) -> dict[str, Any]:
+    """Parse either plain JSON or SSE 'data: ...' payload from an HTTP MCP response."""
+    if "text/event-stream" in content_type.lower():
+        for line in raw_body.splitlines():
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+                if payload:
+                    return dict(json.loads(payload))
+        raise ValueError("SSE response did not contain a JSON-RPC data event.")
+    return dict(json.loads(raw_body))
+
+
+def probe_http_server(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout_sec: float = 10.0,
+) -> ProbeResult:
+    """Probe a remote Streamable HTTP MCP server with initialize + tools/list."""
+    start = time.monotonic()
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    def _post(payload: dict[str, Any], session_id: str | None = None) -> tuple[dict[str, Any], str | None]:
+        hdrs = dict(req_headers)
+        if session_id:
+            hdrs["Mcp-Session-Id"] = session_id
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            new_session = resp.headers.get("Mcp-Session-Id") or session_id
+            body = resp.read().decode("utf-8", errors="replace")
+            return _parse_http_jsonrpc_body(body, ctype), new_session
+
+    try:
+        init_resp, session_id = _post(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "mcp-doctor", "version": "0.2.0"},
+                },
+            }
+        )
+        if "error" in init_resp:
+            raise RuntimeError(f"Initialize error: {init_resp['error']}")
+
+        init_result = init_resp.get("result", {})
+        server_info = init_result.get("serverInfo", {})
+
+        tools: list[ProbeTool] = []
+        try:
+            tools_resp, _ = _post(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                session_id=session_id,
+            )
+            raw_tools = tools_resp.get("result", {}).get("tools", [])
+            tools = [
+                ProbeTool(name=str(t.get("name", "")), description=str(t.get("description", "")))
+                for t in raw_tools
+                if isinstance(t, dict) and t.get("name")
+            ]
+        except Exception:
+            pass
+
+        return ProbeResult(
+            command=[url],
+            ok=True,
+            latency_ms=(time.monotonic() - start) * 1000.0,
+            server_name=server_info.get("name"),
+            server_version=server_info.get("version"),
+            protocol_version=init_result.get("protocolVersion"),
+            tools=tools,
+        )
+    except urllib.error.HTTPError as exc:
+        return ProbeResult(
+            command=[url],
+            ok=False,
+            latency_ms=(time.monotonic() - start) * 1000.0,
+            error=f"HTTP {exc.code}: {exc.reason}",
+        )
+    except Exception as exc:
+        return ProbeResult(
+            command=[url],
+            ok=False,
+            latency_ms=(time.monotonic() - start) * 1000.0,
+            error=str(exc),
+        )

@@ -41,19 +41,22 @@ mcp-doctor discover
 # Auto-discover and check all local MCP configs
 mcp-doctor check
 
-# Check a specific file with strict mode (warnings fail CI) and JSON output
-mcp-doctor check .mcp.json --strict --json
+# Check a specific file with strict mode, env-var verification, and JSON output
+mcp-doctor check .mcp.json --check-env --strict --json
 ```
 
-### 3. Probe a live stdio MCP server
+### 3. Probe a live stdio or Streamable HTTP MCP server
 
-Runs a real `initialize` -> `notifications/initialized` -> `tools/list` JSON-RPC 2.0 handshake:
+Runs a real `initialize` -> `tools/list` JSON-RPC 2.0 handshake:
 
 ```bash
-# Probe a command directly
+# Probe a stdio command directly
 mcp-doctor probe -- npx -y @modelcontextprotocol/server-everything
 
-# Or probe a named server from an existing config file
+# Probe a remote Streamable HTTP MCP server
+mcp-doctor probe --url https://example.com/mcp
+
+# Or probe a named server (stdio or HTTP) from an existing config file
 mcp-doctor probe --config .mcp.json --server memory
 ```
 

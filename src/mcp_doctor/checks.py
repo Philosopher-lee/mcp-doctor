@@ -81,7 +81,20 @@ def _looks_like_secret(key: str, value: str) -> str | None:
     return None
 
 
-def _diagnose_server(name: str, cfg: Any, base_dir: Path | None) -> ServerReport:
+def _extract_env_placeholder(value: str) -> str | None:
+    """Return referenced environment variable name if value is a ${VAR} or $VAR placeholder."""
+    stripped = value.strip()
+    if not PLACEHOLDER_PATTERN.match(stripped):
+        return None
+    return stripped.lstrip("$").strip("{}")
+
+
+def _diagnose_server(
+    name: str,
+    cfg: Any,
+    base_dir: Path | None,
+    check_env: bool = False,
+) -> ServerReport:
     if not isinstance(cfg, dict):
         report = ServerReport(name=name, transport="unknown")
         report.findings.append(
@@ -261,6 +274,18 @@ def _diagnose_server(name: str, cfg: Any, base_dir: Path | None) -> ServerReport
                             hint="Prefer ${ENV_VAR} references or client secret storage.",
                         )
                     )
+                elif check_env:
+                    env_ref = _extract_env_placeholder(v)
+                    if env_ref and env_ref not in os.environ:
+                        report.findings.append(
+                            Finding(
+                                code="UNSET_ENV_VAR",
+                                severity=Severity.WARNING,
+                                server=name,
+                                message=f"Referenced environment variable '{env_ref}' is not set.",
+                                hint=f"Export {env_ref} in your shell or .env before starting this server.",
+                            )
+                        )
 
     return report
 
@@ -269,6 +294,7 @@ def diagnose_config(
     data: Any,
     source: str = "<memory>",
     base_dir: Path | None = None,
+    check_env: bool = False,
 ) -> DiagnosticReport:
     """Validate an already-parsed MCP configuration dictionary."""
     report = DiagnosticReport(source=source)
@@ -294,12 +320,12 @@ def diagnose_config(
         return report
 
     for name, cfg in servers_map.items():
-        report.servers.append(_diagnose_server(str(name), cfg, base_dir=base_dir))
+        report.servers.append(_diagnose_server(str(name), cfg, base_dir=base_dir, check_env=check_env))
 
     return report
 
 
-def diagnose_file(path: str | Path) -> DiagnosticReport:
+def diagnose_file(path: str | Path, check_env: bool = False) -> DiagnosticReport:
     """Load and validate an MCP configuration JSON file."""
     file_path = Path(path).expanduser()
     if not file_path.is_file():
@@ -337,4 +363,4 @@ def diagnose_file(path: str | Path) -> DiagnosticReport:
         )
         return report
 
-    return diagnose_config(data, source=str(file_path), base_dir=file_path.parent)
+    return diagnose_config(data, source=str(file_path), base_dir=file_path.parent, check_env=check_env)

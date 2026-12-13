@@ -9,8 +9,8 @@ from typing import Sequence
 from . import __version__
 from .checks import _extract_servers_map, diagnose_file
 from .discovery import discover_configs
-from .models import DiagnosticReport, Severity
-from .probe import probe_stdio_server
+from .models import DiagnosticReport, ProbeResult, Severity
+from .probe import probe_http_server, probe_stdio_server
 
 
 def _print_report(report: DiagnosticReport) -> None:
@@ -70,7 +70,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print("No MCP configuration files found to check. Pass a file path explicitly.")
         return 0
 
-    reports = [diagnose_file(path) for path in targets]
+    reports = [diagnose_file(path, check_env=args.check_env) for path in targets]
     has_errors = any(not r.ok for r in reports)
     has_warnings = any(r.warning_count > 0 for r in reports)
 
@@ -91,7 +91,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_server_from_config(config_path: Path, server_name: str) -> tuple[list[str], dict[str, str] | None, str | None]:
+def _resolve_server_from_config(
+    config_path: Path,
+    server_name: str,
+) -> tuple[str, list[str] | str, dict[str, str] | None, str | None]:
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     servers_map, err = _extract_servers_map(raw)
     if err or servers_map is None:
@@ -99,34 +102,50 @@ def _resolve_server_from_config(config_path: Path, server_name: str) -> tuple[li
     if server_name not in servers_map:
         raise ValueError(f"Server '{server_name}' not found in '{config_path}'.")
     cfg = servers_map[server_name]
-    if not isinstance(cfg, dict) or "command" not in cfg:
-        raise ValueError(f"Server '{server_name}' is not a valid stdio server entry.")
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Server '{server_name}' configuration must be a JSON object.")
+    if "url" in cfg:
+        headers = (
+            {str(k): str(v) for k, v in cfg.get("headers", {}).items()}
+            if isinstance(cfg.get("headers"), dict)
+            else None
+        )
+        return "http", str(cfg["url"]), headers, None
+    if "command" not in cfg:
+        raise ValueError(f"Server '{server_name}' must define 'command' or 'url'.")
     cmd = [str(cfg["command"])] + [str(a) for a in cfg.get("args", [])]
     env = {str(k): str(v) for k, v in cfg.get("env", {}).items()} if isinstance(cfg.get("env"), dict) else None
-    cwd = str(cfg["cwd"]) if isinstance(cfg.get("cwd"), str) else None
-    return cmd, env, cwd
+    cwd = str(cfg["cwd"]) if isinstance(cfg["cwd"], str) else None
+    return "stdio", cmd, env, cwd
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
-    command: list[str]
-    env: dict[str, str] | None = None
-    cwd: str | None = None
+    result: ProbeResult
 
-    if args.config and args.server:
+    if args.url:
+        result = probe_http_server(url=args.url, timeout_sec=args.timeout)
+    elif args.config and args.server:
         try:
-            command, env, cwd = _resolve_server_from_config(Path(args.config).expanduser(), args.server)
+            kind, target, env_or_headers, cwd = _resolve_server_from_config(
+                Path(args.config).expanduser(), args.server
+            )
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+        if kind == "http":
+            assert isinstance(target, str)
+            result = probe_http_server(url=target, headers=env_or_headers, timeout_sec=args.timeout)
+        else:
+            assert isinstance(target, list)
+            result = probe_stdio_server(command=target, env=env_or_headers, cwd=cwd, timeout_sec=args.timeout)
     elif args.command:
         command = list(args.command)
         if command and command[0] == "--":
             command = command[1:]
+        result = probe_stdio_server(command=command, timeout_sec=args.timeout)
     else:
-        print("Error: Provide either --config + --server or a command after '--'.", file=sys.stderr)
+        print("Error: Provide --url, --config + --server, or a command after '--'.", file=sys.stderr)
         return 2
-
-    result = probe_stdio_server(command=command, env=env, cwd=cwd, timeout_sec=args.timeout)
 
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
@@ -164,11 +183,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     check_p = subparsers.add_parser("check", help="Validate MCP config files for schema, binary, and secret issues.")
     check_p.add_argument("files", nargs="*", help="Config file path(s). Defaults to auto-discovered configs.")
+    check_p.add_argument("--check-env", action="store_true", help="Warn when ${VAR} placeholders are unset in current environment.")
     check_p.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit status.")
     check_p.add_argument("--json", action="store_true", help="Output JSON.")
     check_p.set_defaults(func=_cmd_check)
 
-    probe_p = subparsers.add_parser("probe", help="Run a live stdio MCP initialize + tools/list handshake.")
+    probe_p = subparsers.add_parser("probe", help="Run a live stdio or Streamable HTTP MCP initialize + tools/list handshake.")
+    probe_p.add_argument("--url", help="Remote Streamable HTTP MCP endpoint URL to probe.")
     probe_p.add_argument("--config", help="Path to an MCP config file.")
     probe_p.add_argument("--server", help="Server name inside --config to probe.")
     probe_p.add_argument("--timeout", type=float, default=10.0, help="Handshake timeout in seconds (default: 10).")

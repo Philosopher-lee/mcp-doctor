@@ -2,6 +2,13 @@
 
 All notable changes to `mcp-doctor` will be documented in this file.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- `probe_http_server` and `mcp-doctor probe --url <endpoint>` for probing remote Streamable HTTP MCP servers (JSON & SSE responses).
+- `mcp-doctor probe --config ... --server ...` now supports both stdio and remote HTTP server entries.
+- `mcp-doctor check --check-env` to warn when `${ENV_VAR}` placeholders are unset in the current shell environment.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
